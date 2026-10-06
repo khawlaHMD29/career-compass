@@ -1,0 +1,9 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "career_agent": "./studio_graphs.py:career_agent",
+    "skill_gap_workflow": "./workflow.py:graph",
+    "skill_gap_workflow_llm": "./workflow_llm.py:graph"
+  },
+  "env": ".env"
+}

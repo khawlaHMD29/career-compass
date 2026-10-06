@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+jobs_cache.json
+.langgraph_api/
+private/
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+*.bak
+.pytest_cache/
