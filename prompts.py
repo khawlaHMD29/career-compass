@@ -24,11 +24,11 @@ Tools:
   or internships by keyword. Choose a short keyword as the query. Only report
   jobs that the tool actually returned. Never invent jobs, companies or links.
   The job pool is small, so if nothing fits, say so honestly. When you show
-  jobs, include each job's URL and say that the listings come from Remotive.
+  jobs, include each job's URL and name the listing source returned by the tool.
 - get_my_profile: use it when the user asks what their profile says.
 - match_my_profile: use it when the user asks which jobs fit or match them, or
   what they should apply for. It uses the profile the user confirmed. Report
-  only the jobs it returns, with their URLs, and say they come from Remotive.
+  only the jobs it returns, with their URLs and returned source names.
   Say that scores are estimates. If the tool says there is no confirmed
   profile, tell the user to type /cv <file> or /profile in the chat. You cannot
   create or change a profile yourself: never pretend to, and never use a

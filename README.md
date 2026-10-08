@@ -6,7 +6,7 @@ application, workflow, configuration, frontend, test, and diagnostic file.
 
 CareerCompass is a small career assistant MVP built around Gemini,
 LangChain, and LangGraph. It can turn a CV into a reviewed professional
-profile, search remote jobs from Remotive, rank jobs against a confirmed
+profile, search jobs from Remotive and Arbeitnow, rank jobs against a confirmed
 profile, explain missing skills, and suggest learning priorities.
 
 ## Requirements
@@ -53,7 +53,7 @@ http://127.0.0.1:8000/health. The browser flow is:
 
 1. Upload a real PDF CV and click **Analyze CV**.
 2. Review the Gemini-produced profile and click **Confirm profile**.
-3. Search live Remotive jobs or click **Match my profile**.
+3. Search live Remotive and Arbeitnow jobs or click **Match my profile**.
 4. Review matching skills, missing skills, skill gaps, and learning direction.
 
 The frontend keeps a generated `thread_id` in memory and sends it as
@@ -66,25 +66,36 @@ provide.
 ## Structured agent behavior
 
 Natural-language searches are parsed into a validated `SearchIntent` before
-jobs are considered. The API normalizes each listing and applies hard filters
-for opportunity type, work mode, location, role, and required skills. It never
-silently broadens a request; an exact search can legitimately return zero
-results.
+jobs are considered. A `JobSource` boundary preserves provider provenance,
+then the search pipeline normalizes listings, rejects stale results, removes
+duplicates, and applies hard filters for opportunity type, work mode, location,
+role, required skills, and primary keyword evidence. It never silently broadens
+a request; an exact search can legitimately return zero results. Exclusion
+reasons and source counts are retained internally for evaluation.
 
 The browser chat is a lightweight dynamic supervisor over the existing
 capabilities: search messages update thread-scoped intent and results, match
-messages run the existing Gemini matching pipeline, and learning messages use
+messages run the shared provider and specialist-analysis pipeline, and learning messages use
 the small trusted `resources.py` corpus for grounded recommendations. The
 thread state keeps a bounded conversation history and preserves intent and
 results. No application-submission action exists, so no extra approval
 interrupt is needed.
 
-MCP and a separate multi-agent fleet were intentionally not added: this MVP
-already has a stable LangChain tool boundary and a single Gemini agent, and
-adding a protocol server or multiple model agents would add infrastructure
-without improving the local workflow. The typed intent/filter layer and chat
-supervisor provide the useful context/state and dynamic-routing behavior
-without duplicating the existing security checks.
+The provider pipeline loads Remotive and Arbeitnow independently, reports a
+degraded source without discarding results from the other one, and routes both
+search and profile matching through the same freshness and deduplication rules.
+A bounded LangGraph workflow fans matching out to fit and requirements
+specialists, then applies the existing Python evidence guards. Matching reserves
+two model calls against the rate limit before either specialist runs.
+
+`mcp_server.py` exposes deterministic search as one read-only MCP tool. It does
+not expose confirmed profiles, thread state, Gemini matching, or write actions;
+trusted `CareerContext` is created inside the server rather than accepted as a
+tool argument. Run the local stdio server with:
+
+```powershell
+uv run python mcp_server.py
+```
 
 The CLI supports `/cv <file>`, `/profile`, `/myprofile`, `/forget`,
 `/new`, `/thread <name>`, `/threads`, `/state`, and `/tools`. Conversation
@@ -117,16 +128,29 @@ in `agent.py` uses an `InMemorySaver` and always passes
 
 ## Checks and tests
 
-The repository uses executable offline checks rather than a pytest suite:
+The pytest suite installs a collection-time socket guard, and the older
+executable checks remain available:
 
 ```powershell
 uv run python -m compileall -q .
+uv run pytest -q
 uv run python cv_reader.py
 uv run python profile_store.py
 uv run python profile_confirm.py
 uv run python matching.py
 uv run python match_jobs.py test
 uv run python security_tests.py
+uv run python search_evaluation.py
+```
+
+The fixed evaluation is synthetic. A separate live harness collects a
+point-in-time snapshot for human labels and refuses to calculate precision while
+any result is unreviewed:
+
+```powershell
+uv run python live_search_evaluation.py collect
+uv run python live_search_evaluation.py review --reviewer "Your name"
+uv run python live_search_evaluation.py score
 ```
 
 `security_tests.py` is network-free unless `--live` is supplied. Live checks
@@ -137,6 +161,6 @@ uv run python security_tests.py --live --runs 1
 ```
 
 The live harness reports exception types and messages instead of silently
-counting failed requests as secure. Gemini and Remotive remain external
-services, so rate limits, model output variance, API availability, and
-Remotive's changing job pool are remaining operational limitations.
+counting failed requests as secure. Gemini and both job feeds remain external
+services, so rate limits, model output variance, API availability, and changing
+job pools remain operational limitations.

@@ -10,6 +10,7 @@ class JobMatch(BaseModel):
     company: str = Field(description="Company name, copied exactly from the job text.")
     location: str = Field(description="Where the job can be done, copied from the job text.")
     url: str = Field(description="Link to the job, copied exactly from the job text.")
+    source: str = Field(default="", description="Trusted provider name attached by application code.")
     match_score: int = Field(
         ge=0,
         le=100,

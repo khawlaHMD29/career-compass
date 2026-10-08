@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+from career_context import CareerContext
 from prompts import SYSTEM_PROMPT
 from profile_tools import get_my_profile, match_my_profile
 from tools import find_missing_skills, get_role_skills, search_jobs
@@ -28,6 +29,7 @@ career_agent = create_agent(
         match_my_profile,
     ],
     system_prompt=SYSTEM_PROMPT,
+    context_schema=CareerContext,
 )
 
 

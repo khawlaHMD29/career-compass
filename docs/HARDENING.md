@@ -23,6 +23,8 @@ still open. It is not a guarantee of safety.
   seconds, then answer HTTP 429 with a Retry-After header.
   The constants are MODEL_CALLS_PER_THREAD, MODEL_CALLS_GLOBAL and
   MODEL_WINDOW_SECONDS. Their values are guesses.
+- Matching reserves two units before its fit and requirements specialists run;
+  profile analysis reserves one. A refused reservation starts no model call.
 - Model and job service failures return generic 502 and 503 messages that do
   not include the exception text.
 - ValueError during /api/profile/analyze returns HTTP 400 with a fixed message,
@@ -57,12 +59,14 @@ still open. It is not a guarantee of safety.
 
 - uv run python security_tests.py (last result: 24 pass, 0 fail, 5 known gaps)
 - uv run python api_probe4.py and uv run python api_probe8.py
-- uv run python -c "import api, runpy; api.load_jobs = lambda: []; runpy.run_path('api_probe7.py', run_name='__main__')"
-  (the empty in-memory job fixture keeps this probe offline; running the script
-  directly can fetch Remotive if the job cache is missing or stale)
+- uv run python api_probe7.py (its search branch installs in-memory empty job
+  fixtures, so the probe cannot fetch either live provider)
 - uv run python profile_store.py
 - uv run python match_jobs.py test
-- uv run pytest -q (last result with --durations=5: 26 passed; pyproject.toml restricts discovery to test_*.py)
+- uv run python search_evaluation.py
+- uv run python live_search_evaluation.py review --reviewer "Your name"
+- uv run python live_search_evaluation.py score
+- uv run pytest -q (last result: 56 passed; pyproject.toml restricts discovery to test_*.py)
 - node frontend/src/errorMessage.test.mjs
 - npm --prefix frontend run build
 
@@ -72,7 +76,7 @@ result such as "0 of 3" is weak evidence, not proof.
 test_hardening.py covers listing evidence, tag-only and substring rejection,
 deduplication, already-covered skills, skill-gap propagation, and fixed analysis
 errors with temporary-file cleanup using fake reader/model functions. It does
-not call Gemini or Remotive. The *_test.py demos are excluded from pytest;
+not call Gemini or either job provider. The *_test.py demos are excluded from pytest;
 the four Gemini demos now place execution inside guarded main() functions.
 test_demo_imports.py imports these four plus job_api_test.py with model
 construction/invocation and job-cache reads forbidden, under the socket guard.
@@ -89,6 +93,20 @@ scripts only receive this guard when explicitly importing conftest first.
 The grounding boundary check uses ASCII letter/digit lookarounds; it rejects
 SQL within PostgreSQL and Docker within Dockerized, but is not a complete
 Unicode-aware tokenizer.
+
+The search policy keeps provider identity outside untrusted payload
+fields, canonicalizes only HTTPS URLs for deduplication, and records every hard
+constraint, freshness, and duplicate exclusion. Undated jobs are retained by
+default because absence of a provider date is not proof that a listing is old.
+The fixed evaluation uses synthetic data. The separate live snapshot requires
+human labels before it calculates precision. On 2026-10-06 both providers
+loaded 343 records; 10 returned results were reviewed and all 10 were relevant.
+The data-analyst query returned no result, and the snapshot does not estimate
+recall or future-market behavior.
+
+The MCP surface is read-only and exposes deterministic search only. In-process
+tests verify FastMCP execution and LangChain MCP discovery with network sockets
+blocked. The installed `langchain.mcp` API reports itself as beta.
 
 ## Known gaps (still open)
 
@@ -111,7 +129,6 @@ Unicode-aware tokenizer.
 - A failed request clears the text the user typed in the chat box.
 - The "could not reach the server" message is also shown for other fetch
   failures, such as a request blocked by CORS.
-- clean_job in api.py is not used by any endpoint.
 - The CV text is sent to Google's Gemini API.
 
 ## Not verified
@@ -120,3 +137,5 @@ Unicode-aware tokenizer.
 - The browser flow was not reported after the latest changes.
 - The network-failure message has not been seen in a browser.
 - The match branch of /api/chat has not run against the real model.
+- The new two-specialist matching graph has been exercised with deterministic
+  fake specialists only; no live Gemini matching call was made for this change.

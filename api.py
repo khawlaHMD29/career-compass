@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from cv_reader import MAX_FILE_BYTES, load_cv_text
 from fastapi.concurrency import run_in_threadpool
-from jobs_data import load_jobs
-from match_jobs import match_jobs, safe_https_url
+import career_services
+from career_context import CareerContext
 from profile_builder import Profile, build_profile
-from profile_store import get_confirmed_profile, save_confirmed_profile
-from resources import recommend_resources
-from search_intent import SearchIntent, extract_search_intent, filter_jobs
+from profile_store import save_confirmed_profile
+from search_intent import SearchIntent, extract_search_intent, merge_search_intents
 
 app = FastAPI(title="CareerCompass API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"^http://(?:localhost|127\.0\.0\.1):\d{1,5}$",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-Thread-ID"],
@@ -66,8 +68,10 @@ _model_calls_global: deque = deque()
 _RATE_LOCK = threading.Lock()
 
 
-def rate_limit_model_calls(thread_id: str) -> None:
-    """Raise HTTP 429 if there were too many model-calling requests in the last minute."""
+def rate_limit_model_calls(thread_id: str, cost: int = 1) -> None:
+    """Reserve model-call capacity or raise HTTP 429 before any call starts."""
+    if cost < 1:
+        raise ValueError("model call cost must be positive")
     now = time.monotonic()
     cutoff = now - MODEL_WINDOW_SECONDS
     with _RATE_LOCK:
@@ -79,8 +83,8 @@ def rate_limit_model_calls(thread_id: str) -> None:
         if calls is not None:
             while calls and calls[0] <= cutoff:
                 calls.popleft()
-        if len(_model_calls_global) >= MODEL_CALLS_GLOBAL or (
-            calls is not None and len(calls) >= MODEL_CALLS_PER_THREAD
+        if len(_model_calls_global) + cost > MODEL_CALLS_GLOBAL or (
+            calls is not None and len(calls) + cost > MODEL_CALLS_PER_THREAD
         ):
             raise HTTPException(
                 status_code=429,
@@ -88,8 +92,8 @@ def rate_limit_model_calls(thread_id: str) -> None:
                 headers={"Retry-After": str(MODEL_WINDOW_SECONDS)},
             )
         # Only allowed calls are recorded, so refused calls cannot grow memory.
-        _model_calls_global.append(now)
-        _model_calls_by_thread.setdefault(thread_id, deque()).append(now)
+        _model_calls_global.extend([now] * cost)
+        _model_calls_by_thread.setdefault(thread_id, deque()).extend([now] * cost)
 
 
 def thread_id_or_default(thread_id: str | None) -> str:
@@ -103,17 +107,14 @@ def public_profile(profile: Profile | dict[str, Any]) -> dict[str, Any]:
     return profile.model_dump() if isinstance(profile, Profile) else dict(profile)
 
 
-def clean_job(job: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "title": str(job.get("title") or "Untitled role"),
-        "company": str(job.get("company_name") or "Company not listed"),
-        "location": str(job.get("candidate_required_location") or "Location not listed"),
-        "job_type": str(job.get("job_type") or "Not listed"),
-        "salary": str(job.get("salary") or "Not listed"),
-        "tags": [str(tag).strip() for tag in (job.get("tags") or [])[:12]],
-        "url": safe_https_url(job.get("url")),
-        "description": str(job.get("description") or ""),
-    }
+def cv_read_error_detail(error: ValueError) -> str:
+    """Map known reader failures to fixed, actionable messages without leaking details."""
+    lowered = str(error).lower()
+    if "password-protected" in lowered or "encrypted" in lowered:
+        return "This PDF is password-protected. Remove the password and upload it again."
+    if "no readable text" in lowered:
+        return "No readable text was found. Upload a text-based PDF rather than a scanned image."
+    return "The PDF could not be read. Export it as a standard PDF and try again."
 
 
 def new_state() -> dict[str, Any]:
@@ -166,8 +167,17 @@ async def analyze_cv(
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as temporary:
             temporary.write(content)
             temporary_path = Path(temporary.name)
-        cv = await run_in_threadpool(load_cv_text, temporary_path)
-        result = await run_in_threadpool(build_profile, cv)
+        try:
+            cv = await run_in_threadpool(load_cv_text, temporary_path)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=cv_read_error_detail(error)) from error
+        try:
+            result = await run_in_threadpool(build_profile, cv)
+        except Exception as error:
+            raise HTTPException(
+                status_code=502,
+                detail="CV analysis could not be completed. Please try again.",
+            ) from error
         return {
             "profile": public_profile(result.profile),
             "warnings": result.warnings,
@@ -175,11 +185,8 @@ async def analyze_cv(
             "truncated": cv.truncated,
             "flagged_lines": len(cv.flagged),
         }
-    except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail="CV analysis could not be completed. Please check your PDF and try again.",
-        ) from error
+    except HTTPException:
+        raise
     except Exception as error:
         raise HTTPException(
             status_code=502,
@@ -206,7 +213,7 @@ def confirm_profile(
 @app.get("/api/profile")
 def current_profile(x_thread_id: str | None = Header(default=None)) -> dict[str, Any]:
     thread_id = thread_id_or_default(x_thread_id)
-    profile = get_confirmed_profile(thread_id)
+    profile = career_services.confirmed_profile(CareerContext(thread_id, "browser"))
     if profile is None:
         raise HTTPException(status_code=404, detail="No confirmed profile exists for this thread.")
     return {"profile": profile, "thread_id": thread_id}
@@ -217,23 +224,30 @@ def search_jobs(
     request: JobSearchRequest,
     x_thread_id: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    query = request.query.strip()
-    intent = extract_search_intent(query)
     thread_id = thread_id_or_default(x_thread_id)
+    context = CareerContext(thread_id, "browser")
+    state = state_for(thread_id)
+    previous = SearchIntent.model_validate(state["intent"]) if state["intent"] else None
+    intent = merge_search_intents(previous, extract_search_intent(request.query))
+    profile = career_services.confirmed_profile(context)
     try:
-        jobs = load_jobs()
+        search = career_services.search_with_intent(
+            context,
+            intent,
+            query=request.query,
+            profile=profile,
+        )
     except (httpx.HTTPError, ValueError) as error:
         raise HTTPException(status_code=503, detail="The job service is unavailable. Try again later.") from error
-    filtered = filter_jobs(jobs, intent)
-    filtered.sort(key=lambda job: sum(skill.lower() in f"{job.title} {job.description}".lower() for skill in intent.skills), reverse=True)
-    state = state_for(thread_id)
-    state["intent"] = intent.model_dump()
-    state["jobs"] = [job.model_dump() for job in filtered]
+    state["intent"] = search.intent.model_dump()
+    state["jobs"] = [job.model_dump() for job in search.jobs]
     return {
-        "query": query,
-        "intent": intent.model_dump(),
-        "total": len(filtered),
-        "jobs": [job.model_dump() for job in filtered[: request.limit]],
+        "query": search.query,
+        "intent": search.intent.model_dump(),
+        "total": len(search.jobs),
+        "jobs": [job.model_dump() for job in search.jobs[: request.limit]],
+        "unavailable_sources": [failure.source for failure in search.source_failures],
+        "personalized": search.personalized,
     }
 
 
@@ -266,6 +280,7 @@ def chat(
 ) -> dict[str, Any]:
     """A small dynamic supervisor over existing typed capabilities."""
     thread_id = thread_id_or_default(x_thread_id)
+    context = CareerContext(thread_id, "browser")
     state = state_for(thread_id)
     message = " ".join(request.message.split())
     state["messages"].append({"role": "user", "content": message})
@@ -274,51 +289,69 @@ def chat(
     lowered = message.lower()
     route = route_message(lowered)
     if route == "location":
-        previous = SearchIntent.model_validate(state["intent"]) if state["intent"] else extract_search_intent(message)
-        updated = previous.model_copy(update={"location": "Europe" if "europe" in lowered else ("Germany" if "germany" in lowered else "France")})
-        state["intent"] = updated.model_dump()
+        previous = SearchIntent.model_validate(state["intent"]) if state["intent"] else None
+        updated = merge_search_intents(previous, extract_search_intent(message))
         try:
-            state["jobs"] = [job.model_dump() for job in filter_jobs(load_jobs(), updated)]
+            search = career_services.search_with_intent(
+                context,
+                updated,
+                query=message,
+                profile=career_services.confirmed_profile(context),
+            )
         except (httpx.HTTPError, ValueError) as error:
             raise HTTPException(status_code=503, detail="The job service is unavailable. Try again later.") from error
+        state["intent"] = search.intent.model_dump()
+        state["jobs"] = [job.model_dump() for job in search.jobs]
         response = f"Updated this thread to only show opportunities in {updated.location}."
-        result = {"intent": updated.model_dump(), "jobs": state["jobs"], "total": len(state["jobs"])}
+        result = {"intent": updated.model_dump(), "jobs": state["jobs"], "total": len(state["jobs"]), "personalized": search.personalized, "unavailable_sources": [failure.source for failure in search.source_failures]}
     elif route == "search":
-        intent = extract_search_intent(message)
-        state["intent"] = intent.model_dump()
+        previous = SearchIntent.model_validate(state["intent"]) if state["intent"] else None
+        intent = merge_search_intents(previous, extract_search_intent(message))
         try:
-            filtered = filter_jobs(load_jobs(), intent)
+            search = career_services.search_with_intent(
+                context,
+                intent,
+                query=message,
+                profile=career_services.confirmed_profile(context),
+            )
         except (httpx.HTTPError, ValueError) as error:
             raise HTTPException(status_code=503, detail="The job service is unavailable. Try again later.") from error
-        state["jobs"] = [job.model_dump() for job in filtered]
+        intent = search.intent
+        state["intent"] = intent.model_dump()
+        state["jobs"] = [job.model_dump() for job in search.jobs]
+        focus = intent.role or ", ".join(intent.skills) or "role unspecified"
+        location = (
+            f"{intent.location} or remote"
+            if intent.remote_or_location
+            else (intent.location or "anywhere")
+        )
         response = (
             f"I understood: {intent.opportunity_type} opportunities, "
-            f"{intent.work_mode} work, {', '.join(intent.skills) or 'role unspecified'}, "
-            f"location {intent.location or 'anywhere'}."
+            f"{intent.work_mode} work, {focus}, location {location}."
         )
-        result = {"intent": intent.model_dump(), "jobs": state["jobs"], "total": len(state["jobs"])}
+        result = {"intent": intent.model_dump(), "jobs": state["jobs"], "total": len(state["jobs"]), "personalized": search.personalized, "unavailable_sources": [failure.source for failure in search.source_failures]}
     elif route == "learn":
-        profile = get_confirmed_profile(thread_id)
+        profile = career_services.confirmed_profile(context)
         gaps = state.get("matches", {}).get("skill_gaps", []) if state.get("matches") else []
-        skills = [gap["skill"] for gap in gaps]
         response = "Here are grounded next steps based on your current matches."
-        result = {"recommendations": recommend_resources(skills), "profile": profile}
+        result = {"recommendations": career_services.recommendations_for_gaps(context, gaps), "profile": profile}
     elif route == "match":
-        profile = get_confirmed_profile(thread_id)
+        profile = career_services.confirmed_profile(context)
         if not profile:
             response = "Confirm your CV profile first, then I can compare opportunities against it."
             result = {}
         else:
-            rate_limit_model_calls(thread_id)
+            rate_limit_model_calls(thread_id, cost=2)
             try:
-                report, notes, pool_size, sent = match_jobs(profile)
+                matched = career_services.match_confirmed_profile(context, profile=profile)
             except (httpx.HTTPError, ValueError) as error:
                 raise HTTPException(status_code=503, detail="The job service is unavailable. Try again later.") from error
             except Exception as error:
                 raise HTTPException(status_code=502, detail="Job matching could not be completed.") from error
+            report = matched.report
             state["matches"] = {"matches": [item.model_dump() for item in report.matches], "skill_gaps": [gap.model_dump() for gap in report.skill_gaps]}
             response = f"I found {len(report.matches)} ranked matches and {len(report.skill_gaps)} recurring skill gaps."
-            result = {**state["matches"], "notes": notes, "pool_size": pool_size, "sent_to_model": sent}
+            result = {**state["matches"], "notes": list(matched.notes), "pool_size": matched.pool_size, "sent_to_model": matched.sent_to_model, "model_calls": matched.model_calls, "unavailable_sources": [failure.source for failure in matched.source_failures]}
     else:
         response = "I can analyze your CV, search constrained opportunities, match your profile, or recommend what to learn."
         result = {}
@@ -338,23 +371,35 @@ def get_state(x_thread_id: str | None = Header(default=None)) -> dict[str, Any]:
 @app.post("/api/jobs/match")
 def match_profile(x_thread_id: str | None = Header(default=None)) -> dict[str, Any]:
     thread_id = thread_id_or_default(x_thread_id)
-    profile = get_confirmed_profile(thread_id)
+    context = CareerContext(thread_id, "browser")
+    profile = career_services.confirmed_profile(context)
     if profile is None:
         raise HTTPException(status_code=404, detail="Confirm a CV profile before matching jobs.")
-    rate_limit_model_calls(thread_id)
+    rate_limit_model_calls(thread_id, cost=2)
     try:
-        report, notes, pool_size, sent = match_jobs(profile)
+        matched = career_services.match_confirmed_profile(context, profile=profile)
     except (httpx.HTTPError, ValueError) as error:
         raise HTTPException(status_code=503, detail="The job service is unavailable. Try again later.") from error
     except Exception as error:
         raise HTTPException(status_code=502, detail="Job matching could not be completed.") from error
+    report = matched.report
     payload = {
         "matches": [match.model_dump() for match in report.matches],
         "skill_gaps": [gap.model_dump() for gap in report.skill_gaps],
-        "notes": notes,
-        "pool_size": pool_size,
-        "sent_to_model": sent,
+        "notes": list(matched.notes),
+        "pool_size": matched.pool_size,
+        "sent_to_model": matched.sent_to_model,
+        "model_calls": matched.model_calls,
         "profile": profile,
+        "unavailable_sources": [failure.source for failure in matched.source_failures],
     }
     state_for(thread_id)["matches"] = payload
     return payload
+
+
+# Production containers build the React app into this directory. Mounting it
+# last keeps every /api route and /docs owned by FastAPI while serving one
+# same-origin application from Render.
+FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")

@@ -16,13 +16,22 @@ career-compass/
 ├── prompts.py                System prompt and tool-use/security rules
 ├── tools.py                  Agent tools for role skills, gaps, and jobs
 ├── profile_tools.py          Agent tools for the confirmed profile and matches
+├── career_context.py         Trusted per-run thread identity and provenance
+├── career_services.py        Shared search, profile, match, and learning services
 ├── cv_reader.py              PDF/text/Markdown loading and CV sanitization
 ├── profile_builder.py        Gemini CV-to-Pydantic profile extraction
 ├── profile_confirm.py        LangGraph human confirmation workflow
 ├── profile_store.py          Thread-scoped confirmed-profile storage
 ├── jobs_data.py              Remotive fetching, validation, caching, retries
+├── arbeitnow_data.py         Arbeitnow fetching, validation, caching, retries
+├── job_sources.py            Provider protocol and live/static adapters
+├── job_search.py             Freshness, deduplication, and search diagnostics
 ├── search_intent.py          Typed search intent and hard job filters
+├── search_evaluation.py      Fixed offline retrieval-quality benchmark
+├── live_search_evaluation.py Human-reviewed live snapshot and precision scorer
 ├── match_jobs.py             Gemini-assisted job ranking and evidence guards
+├── analysis_graph.py         Parallel fit/requirements specialists and verifier
+├── mcp_server.py             Read-only MCP search server
 ├── matching.py               Deterministic matching and skill-gap computation
 ├── resources.py              Trusted learning-resource recommendations
 ├── schemas.py                Pydantic match and skill-gap output schemas
@@ -31,6 +40,10 @@ career-compass/
 ├── studio_graphs.py          Graph exported to LangGraph Studio
 ├── security_tests.py         Offline/live security regression harness
 ├── test_search_intent.py     Pytest coverage for intent and filtering
+├── test_job_search.py        Provider, freshness, deduplication, and eval tests
+├── test_live_search_evaluation.py  Review-gate and live scorer tests
+├── test_analysis_graph.py     Offline specialist fan-out/fan-in tests
+├── test_mcp_server.py         In-process MCP and LangChain adapter tests
 ├── test_hardening.py         Offline listing-evidence and analysis-error regressions
 ├── conftest.py               Collection-time Python socket guard for pytest
 ├── test_network_guard.py     Socket blocking and local socket-pair regressions
@@ -40,7 +53,10 @@ career-compass/
 ├── uv.lock                   Reproducible Python dependency lockfile
 ├── README.md                 Quick-start and product-level documentation
 ├── sample_cv.txt             Small local CV fixture
-├── jobs_cache.json           Local Remotive job cache
+├── jobs_cache.json           Ignored local Remotive job cache
+├── arbeitnow_jobs_cache.json Ignored local Arbeitnow job cache
+├── evaluation/
+│   └── live_search_review.json  Reviewed point-in-time live retrieval sample
 ├── frontend/
 │   ├── package.json          Vite/React scripts and dependencies
 │   ├── package-lock.json     Locked frontend dependencies
@@ -63,12 +79,14 @@ application source.
 
 ## 2. Runtime architecture
 
-CareerCompass has three user-facing entry points:
+CareerCompass has four entry points:
 
 1. **Browser:** React/Vite in `frontend/` calls `api.py` over HTTP.
 2. **CLI:** `chat.py` starts the interactive terminal application.
 3. **LangGraph Studio:** `langgraph.json` exposes the graphs in
    `studio_graphs.py`, `workflow.py`, and `workflow_llm.py`.
+4. **MCP:** `mcp_server.py` exposes read-only deterministic job search over
+   stdio for compatible clients.
 
 The browser adapter deliberately reuses the existing Python modules rather
 than creating a second business-logic implementation:
@@ -83,13 +101,19 @@ PDF CV
   → profile_store.py[thread_id]
 
 search text
+  → api.py or agent tool
+  → career_services.py
   → search_intent.py
-  → jobs_data.py / Remotive cache
+  → Remotive + Arbeitnow adapters and caches
   → normalize_job + hard filters
   → real HTTPS job listings
 
 confirmed Profile + job pool
-  → match_jobs.py
+  → api.py or agent tool
+  → career_services.py
+  → the same prepared provider pool
+  → analysis_graph.py fit + requirements specialists
+  → match_jobs.py deterministic evidence verifier
   → schemas.py / matching.py
   → ranked matches + deterministic skill gaps
   → resources.py learning recommendations
@@ -116,8 +140,9 @@ It provides:
   location constraints, matching, and learning requests.
 - `GET /api/state` — exposes bounded thread metadata for the UI.
 
-`api.py` also owns browser CORS configuration, request validation, safe public
-serialization, and `_THREAD_STATE`. The browser sends a generated thread ID
+`api.py` also owns browser CORS configuration, request validation, response
+serialization, and `_THREAD_STATE`. Search, profile reads, matching, and
+learning-resource selection pass through `career_services.py`. The browser sends a generated thread ID
 in `X-Thread-ID`; invalid or missing IDs are rejected. In-memory state is
 process-local and is lost when the API restarts.
 
@@ -197,9 +222,19 @@ fields before saving. It exposes save, read, and forget operations.
 
 ### `profile_tools.py`
 
-Adapts profile storage and matching to LangChain tools. It reads the current
-thread ID from LangGraph configuration, formats a safe profile for the agent,
-and invokes profile matching only when a confirmed profile exists.
+Adapts the shared profile and matching services to LangChain tools. LangGraph
+injects `ToolRuntime[CareerContext]`; this runtime parameter is absent from the
+model-visible tool schema. The tools fail closed if application-created context
+is missing and invoke matching only when a confirmed profile exists.
+
+### `career_context.py` and `career_services.py`
+
+`CareerContext` is immutable trusted per-run context. Application entry points
+construct it from validated server or CLI data; model-generated tool arguments
+cannot choose its thread ID. `career_services.py` is the common application
+layer for typed job search, confirmed-profile reads, matching, and grounded
+learning recommendations. The FastAPI routes and agent tools use these same
+functions, so their filtering and match boundaries stay aligned.
 
 ### `confirm_cli.py`
 
@@ -208,11 +243,25 @@ human-confirmation flow.
 
 ## 5. Jobs, search intent, and matching
 
-### `jobs_data.py`
+### `jobs_data.py` and `arbeitnow_data.py`
 
-Fetches jobs from Remotive, validates the response shape, keeps only usable
-records, retries transient failures, and updates the local cache atomically.
-It provides the common `load_jobs()` source used by the API and agent tools.
+Fetch jobs from Remotive and Arbeitnow respectively, validate response shapes,
+retry transient failures, and update separate local caches atomically.
+
+### `job_sources.py` and `job_search.py`
+
+`JobSource` is the provider-neutral, read-only boundary for listing retrieval.
+The Remotive adapter records that feed's remote-work guarantee. The Arbeitnow
+adapter maps its explicit remote flag, timestamps, job types, and European
+location fields without promoting loose tags into a trusted category. Providers
+load independently; one failure is reported while the other provider's results
+remain usable. The static adapter supports deterministic tests and evaluation.
+
+The search preparation pipeline normalizes provider records, applies hard
+constraints, rejects listings older than 60 days, retains undated listings by
+explicit default policy, prefers the freshest complete representation of a
+duplicate, and records exclusion/source counts. Duplicate identity uses a
+canonical HTTPS URL or normalized company and title.
 
 ### `search_intent.py`
 
@@ -226,9 +275,29 @@ Defines:
 - `normalize_job()` — safe normalization of external job records.
 - `filter_jobs()` — hard filtering for internship/job type, remote/hybrid/
   onsite mode, location, role, and skills.
+- `exclusion_reasons()` — named reasons for every failed hard constraint.
+- `relevance_score()` — deterministic title/category/tag/text ranking.
 
 Explicit constraints are never silently broadened. Zero exact results are a
-valid outcome.
+valid outcome. Title and provider category remain the strongest evidence.
+Description-only recall is allowed for whole-word skill/role evidence in clear
+requirements prose or for a controlled role synonym; loose tags alone cannot
+admit a result. Location checks use the provider location field rather than
+incidental place names in the description.
+
+### `search_evaluation.py`
+
+Runs four fixed searches over synthetic provider data through the production
+service. It reports precision@5, recall@5, hard-constraint violations,
+duplicates, and stale results without a model or network connection. This is a
+small regression benchmark, not a claim about live-market relevance.
+
+`live_search_evaluation.py` fetches the configured live providers into a saved
+review file, requires a boolean label and written reason for every returned
+listing, and only then reports precision@5. The 2026-10-06 snapshot reviewed ten
+results from a 343-listing pool with precision 1.0; one data-analyst query had
+zero results, so it has no precision estimate. This is point-in-time evidence,
+not a live-market recall estimate.
 
 ### `tools.py`
 
@@ -238,7 +307,8 @@ Contains the original LangChain tools:
 - `find_missing_skills()` compares user skills with catalog requirements.
 - `search_jobs()` exposes safe job search to the Gemini agent.
 
-It also sanitizes external text and permits only HTTPS URLs in tool output.
+It delegates job selection to `career_services.py`, then sanitizes external
+text and emits only the normalized HTTPS URLs accepted by `search_intent.py`.
 
 ### `match_jobs.py`
 
@@ -251,6 +321,24 @@ Missing skills require case-insensitive whole-skill occurrence in the cleaned
 listing title or description; tags alone are insufficient. Unsupported skills
 are dropped before gap counting. Literal occurrence does not establish whether
 the listing actually requires a skill, and does not resolve synonyms or negation.
+
+### `analysis_graph.py`
+
+Compiles a bounded LangGraph workflow. Deterministic retrieval selects at most
+eight candidates; fit and requirements specialists run in parallel with no
+tools or thread state; a deterministic fan-in merges their structured output
+and re-applies URL, score, evidence, missing-skill, and result-count guards.
+`career_services.py` supplies the same fresh, deduplicated multi-provider pool
+used by search. An empty pool skips both model calls.
+
+### `mcp_server.py`
+
+Provides one read-only `search_career_jobs` tool through FastMCP. The tool
+accepts only query and limit, creates trusted context inside server code, and
+returns normalized provenance. Profile access, matching, and mutations are not
+exposed. `test_mcp_server.py` verifies the in-process transport and tool
+discovery through the installed `langchain.mcp.MCPAdapter`; that adapter is
+currently marked beta by LangChain.
 
 ### `matching.py`
 
@@ -278,7 +366,9 @@ resource lookup, not a vector database.
 
 Creates the standalone Gemini agent with the tools from `tools.py` and
 `profile_tools.py`. It uses an `InMemorySaver` checkpointer and always passes
-`configurable.thread_id`, which isolates conversation messages by thread.
+`configurable.thread_id`, which isolates evolving conversation messages by
+thread. Each invocation also passes a server-created `CareerContext` through
+LangGraph's `context=` channel. That per-run context is not checkpointed.
 
 ### `main.py`
 
@@ -310,7 +400,9 @@ validation.
 
 ### `studio_graphs.py`
 
-Exports the `career_agent` graph for LangGraph Studio. `langgraph.json`
+Exports the `career_agent` graph for LangGraph Studio. The graph declares the
+same `CareerContext` schema; a Studio caller must supply that trusted context
+for stateful tools, which otherwise fail closed. `langgraph.json`
 registers it together with the two skill-gap graphs:
 
 - `career_agent`
@@ -387,7 +479,8 @@ can be uploaded through the browser or passed to the CLI.
 ### `pyproject.toml` and `uv.lock`
 
 The Python project requires Python 3.13+. Runtime dependencies include
-FastAPI, HTTPX, LangChain, Gemini integration, LangGraph, Pydantic, pypdf,
+FastAPI, HTTPX, LangChain with its MCP extra, FastMCP, Gemini integration,
+LangGraph, Pydantic, pypdf,
 python-dotenv, and multipart upload support. Development dependencies include
 pytest, the LangGraph CLI, and terminal helpers. `uv.lock` records exact
 resolved versions.
@@ -400,8 +493,8 @@ The required secret is:
 GOOGLE_API_KEY=...
 ```
 
-`.env` must remain local and is ignored by Git. Remotive is accessed over
-HTTPS by the job-fetching code.
+`.env` must remain local and is ignored by Git. Remotive and Arbeitnow are
+accessed over HTTPS by the job-fetching code.
 
 ## 10. State and trust boundaries
 
@@ -412,6 +505,12 @@ There are three separate state scopes:
 | Agent messages | LangGraph checkpointer | `thread_id` | In memory for standalone agent |
 | Confirmed profile | `profile_store.py` | `thread_id` | In memory for API/CLI process |
 | Browser workflow state | `_THREAD_STATE` in `api.py` | `X-Thread-ID` | In memory for API process |
+
+`CareerContext` is trusted per-run input and is intentionally separate from
+these evolving stores. Browser code constructs it only after validating
+`X-Thread-ID`; the CLI constructs it from its active thread. LangGraph injects
+it into tools through `ToolRuntime`, so it is not a model-controlled argument.
+Stage 1 leaves `_THREAD_STATE` and all storage lifetimes unchanged.
 
 CV text, job descriptions, job titles, URLs, and model-generated explanations
 are treated as untrusted content. Validation and sanitization happen before
@@ -446,6 +545,9 @@ Validation commands:
 ```powershell
 uv run pytest -q
 uv run python security_tests.py
+uv run python search_evaluation.py
+uv run python live_search_evaluation.py review --reviewer "Your name"
+uv run python live_search_evaluation.py score
 uv run python -m compileall -q .
 Set-Location frontend
 npm run build

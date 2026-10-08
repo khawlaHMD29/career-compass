@@ -136,6 +136,7 @@ def format_candidate(number: int, job: dict, evidence: dict[str, list[str]]) -> 
     tags = ", ".join(str(tag).strip() for tag in (job.get("tags") or [])[:25]) or "none"
     return (
         f"JOB {number}\n"
+        f"Source: {job.get('_source') or 'unknown'}\n"
         f"Title: {job.get('title')}\n"
         f"Company: {job.get('company_name')}\n"
         f"Location: {job.get('candidate_required_location')}\n"
@@ -264,6 +265,7 @@ def build_report(
                 company=job.get("company_name") or "not listed",
                 location=job.get("candidate_required_location") or "not listed",
                 url=safe_https_url(job.get("url")),
+                source=str(job.get("_source") or "Remotive"),
                 match_score=score,
                 matching_skills=list(evidence.keys()),
                 missing_skills=missing[:MAX_MISSING],
@@ -279,9 +281,9 @@ def build_report(
     return MatchReport(matches=matches, skill_gaps=gaps), notes
 
 
-def match_jobs(profile: dict) -> tuple[MatchReport, list[str], int, int]:
+def match_jobs(profile: dict, jobs: list[dict] | None = None) -> tuple[MatchReport, list[str], int, int]:
     """The whole pipeline. Returns (report, notes, jobs in the pool, jobs sent to the model)."""
-    jobs = load_jobs()  # uses the cache. It calls Remotive only if the cache is older than 6 hours.
+    jobs = jobs if jobs is not None else load_jobs()
     candidates = pick_candidates(jobs, profile)
     if not candidates:
         note = "No job in the pool shares a skill or a role word with the profile."
@@ -315,7 +317,7 @@ def print_report(report: MatchReport, notes: list[str]) -> None:
     for note in notes:
         print("-", note)
     print()
-    print("Source: Remotive (remotive.com). Open each URL to see the full listing.")
+    print("Open each URL to see the full listing and its named source.")
 
 
 # ---------------------------------------------------------------------------

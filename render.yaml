@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: careercompass
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false

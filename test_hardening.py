@@ -70,8 +70,39 @@ def test_analysis_value_error_is_private_and_temp_file_is_removed(api_module, mo
             headers={"X-Thread-ID": uuid.uuid4().hex},
             files={"file": ("fixture.pdf", b"%PDF-1.4 synthetic", "application/pdf")},
         )
-    assert response.status_code == 400
-    assert response.json() == {"detail": "CV analysis could not be completed. Please check your PDF and try again."}
+    if failure_stage == "reader":
+        assert response.status_code == 400
+        assert response.json() == {"detail": "The PDF could not be read. Export it as a standard PDF and try again."}
+    else:
+        assert response.status_code == 502
+        assert response.json() == {"detail": "CV analysis could not be completed. Please try again."}
     assert sentinel not in response.text
     assert len(temporary_paths) == 1
     assert not temporary_paths[0].exists()
+
+
+@pytest.mark.parametrize(
+    "reader_error,expected_detail",
+    [
+        (
+            "The PDF is password-protected. Remove the password first.",
+            "This PDF is password-protected. Remove the password and upload it again.",
+        ),
+        (
+            "No readable text found in the file. A scanned PDF would need OCR.",
+            "No readable text was found. Upload a text-based PDF rather than a scanned image.",
+        ),
+    ],
+)
+def test_analysis_explains_safe_pdf_failures(api_module, monkeypatch, reader_error, expected_detail):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(api_module, "load_cv_text", lambda path: (_ for _ in ()).throw(ValueError(reader_error)))
+    with TestClient(api_module.app) as client:
+        response = client.post(
+            "/api/profile/analyze",
+            headers={"X-Thread-ID": uuid.uuid4().hex},
+            files={"file": ("fixture.pdf", b"%PDF-1.4 synthetic", "application/pdf")},
+        )
+    assert response.status_code == 400
+    assert response.json() == {"detail": expected_detail}

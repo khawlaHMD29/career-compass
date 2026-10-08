@@ -4,7 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="CareerCompass AI career profile and job matching" />
+    <meta name="theme-color" content="#f5f2e9" />
     <title>CareerCompass AI</title>
+    <script>
+      try {
+        const savedTheme = localStorage.getItem("careercompass-theme");
+        const dark = savedTheme === "dark" || (!savedTheme && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#07111f" : "#f5f2e9";
+      } catch {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
